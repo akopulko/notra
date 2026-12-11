@@ -427,8 +427,10 @@ private extension NotesList {
             status: String(describing: store.searchStatus),
             matchingBundleNames: selectedTagIDs.isEmpty
                 ? nil
-                : Set(store.notes.filter { NoteTagFilter.matches($0, selectedIDs: selectedTagIDs) }
-                    .map { $0.url.lastPathComponent })
+                : Set(
+                    store.notes.filter { NoteTagFilter.matches($0, selectedIDs: selectedTagIDs) }
+                        .map { $0.url.lastPathComponent }
+                )
         )
     }
 

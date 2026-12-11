@@ -7,10 +7,11 @@ import PhotosUI
 
 /// Uses a changing request ID to tell the editor to select an imported local attachment.
 struct MarkdownAttachmentSelectionRequest: Equatable {
-    static let empty = MarkdownAttachmentSelectionRequest(id: 0, url: nil)
+    static let empty = MarkdownAttachmentSelectionRequest(id: 0, url: nil, noteID: nil)
 
     let id: Int
     let url: URL?
+    let noteID: URL?
 }
 
 #if os(iOS)

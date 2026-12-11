@@ -15,25 +15,26 @@ struct MarkdownEditorSelectionSnapshot: Equatable {
         isEmpty=\(isEmpty); textUTF16Length=\(text.utf16.count)
         """
     }
+
+    func range(in text: String) -> Range<String.Index> {
+        let lower = min(max(lowerOffset, 0), text.utf16.count)
+        let upper = min(max(upperOffset, lower), text.utf16.count)
+        let lowerUTF16 = text.utf16.index(text.utf16.startIndex, offsetBy: lower)
+        let upperUTF16 = text.utf16.index(text.utf16.startIndex, offsetBy: upper)
+        guard let lowerIndex = String.Index(lowerUTF16, within: text),
+              let upperIndex = String.Index(upperUTF16, within: text)
+        else {
+            return text.endIndex..<text.endIndex
+        }
+        return lowerIndex..<upperIndex
+    }
 }
 
-/// Retains the current and last useful non-empty selection across native editor callbacks.
+/// Tracks only the native editor's current selection, including deliberate caret movement.
 final class MarkdownEditorSelectionStore {
     var snapshot = MarkdownEditorSelectionSnapshot()
-    var lastNonEmptySnapshot: MarkdownEditorSelectionSnapshot?
 
     func record(_ newSnapshot: MarkdownEditorSelectionSnapshot) {
-        guard newSnapshot != snapshot else {
-            if !newSnapshot.isEmpty, lastNonEmptySnapshot != newSnapshot {
-                lastNonEmptySnapshot = newSnapshot
-            }
-            return
-        }
-
         snapshot = newSnapshot
-        guard !newSnapshot.isEmpty else {
-            return
-        }
-        lastNonEmptySnapshot = newSnapshot
     }
 }

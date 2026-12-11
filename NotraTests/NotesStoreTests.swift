@@ -281,12 +281,34 @@ struct NotesStoreTests {
         await harness.store.selectionChanged()
         harness.store.toggleTask(
             MarkdownTaskMarker(line: 1, column: 3, state: .unchecked),
-            to: .checked
+            to: .checked,
+            expectedMarkdown: "- [ ] Complete this task"
         )
 
         #expect(harness.store.editorText == "- [x] Complete this task")
         await harness.store.saveNow()
         #expect(try harness.repository.loadNote(at: note.url).markdown == "- [x] Complete this task")
+    }
+
+    @Test
+    func `preview task toggle rejects stale markdown and a pending selection`() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let alpha = try harness.makeNote(markdown: "- [ ] Original task")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let marker = MarkdownTaskMarker(line: 1, column: 3, state: .unchecked)
+        harness.store.updateEditorText("- [ ] Replacement task")
+
+        harness.store.toggleTask(marker, to: .checked, expectedMarkdown: alpha.markdown)
+        #expect(harness.store.editorText == "- [ ] Replacement task")
+        harness.store.selectedNoteID = beta.id
+        harness.store.toggleTask(marker, to: .checked, expectedMarkdown: harness.store.editorText)
+        #expect(harness.store.editorText == "- [ ] Replacement task")
+        await harness.store.selectionChanged()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "- [ ] Replacement task")
     }
 
     @Test
@@ -836,7 +858,10 @@ struct NotesStoreTests {
 
         let store = NotesStore(
             repository: TextBundleNoteRepository(rootURL: rootURL),
-            sortPreferenceStorage: NoteSortPreferenceStorage(userDefaults: userDefaults)
+            sortPreferenceStorage: NoteSortPreferenceStorage(userDefaults: userDefaults),
+            searchIndex: SQLiteNoteSearchIndex(databaseURL: rootURL.appendingPathComponent("search.sqlite")),
+            storagePreferenceStorage: NoteStoragePreferenceStorage(userDefaults: userDefaults),
+            iCloudAvailability: { false }
         )
 
         #expect(store.sortPreference == NoteSortPreference(field: .dateEdited, direction: .oldestFirst))
@@ -931,7 +956,7 @@ struct NotesStoreTests {
     @Test
     func `attachment projection publishes stored byte count`() async throws {
         let harness = try makeHarness()
-        let byteCount = 4_096
+        let byteCount = 4096
         let sourceURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(UUID().uuidString).bin")
         defer {
@@ -1047,7 +1072,7 @@ struct NotesStoreTests {
         #expect(NoteTagFilter.availableTags(in: harness.store.notes).isEmpty)
     }
 
-#if os(macOS)
+    #if os(macOS)
     @Test
     func `importing Markdown creates independent notes and indexes their bodies`() async throws {
         let harness = try makeHarness()
@@ -1087,7 +1112,7 @@ struct NotesStoreTests {
         #expect(repeatedURL != alphaSummary.id)
         #expect(harness.store.notes.count == 3)
         #expect(try harness.repository.loadNote(at: alphaSummary.url).markdown == alphaBody)
-        #expect(try harness.repository.loadNote(at: try #require(repeatedURL)).markdown == alphaBody)
+        #expect(try harness.repository.loadNote(at: #require(repeatedURL)).markdown == alphaBody)
 
         try await waitUntilSearchReady(harness.store)
         let alphaSearch = await harness.store.searchNotes(query: "uniquealpha", limit: 20, offset: 0)
@@ -1186,12 +1211,12 @@ struct NotesStoreTests {
         #expect(harness.store.selectedNoteID == initialSelection)
 
         let importedURL = await harness.store.importNotes(from: [emptyURL])
-        let importedNote = try harness.repository.loadNote(at: try #require(importedURL))
+        let importedNote = try harness.repository.loadNote(at: #require(importedURL))
         #expect(importedNote.markdown.isEmpty)
         #expect(harness.store.editorText.isEmpty)
         #expect(harness.store.notes.count == 2)
     }
-#endif
+    #endif
 
     @Test
     func `duplication flushes latest edits and cancels an older deferred save`() async throws {
@@ -1246,7 +1271,7 @@ struct NotesStoreTests {
         #expect(try harness.repository.loadNote(at: editor.url).markdown == "# A\n\nPending A")
         #expect(try harness.repository.loadNote(at: copyURL).markdown == "# \(duplicatedTitle("B"))\n\nBody B")
         let copy = try harness.repository.loadNote(at: copyURL)
-        #expect(copy.createdAt == (try harness.repository.loadNote(at: source.url)).createdAt)
+        #expect(try copy.createdAt == (harness.repository.loadNote(at: source.url)).createdAt)
         #expect(try modificationDates(of: copy) == sourceDates)
         #expect(try modificationDates(of: source) == sourceDates)
         #expect(harness.store.selectedNoteID == copyURL)
@@ -1339,6 +1364,530 @@ struct NotesStoreTests {
         #expect(try harness.repository.loadNote(at: source.url).markdown == source.markdown)
     }
 
+    @Test(arguments: [false, true])
+    func `note deletion preserves selection changes and respects cancellation during its drain`(cancel: Bool) async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        let gamma = try harness.makeNote(markdown: "Gamma")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let betaSummary = try #require(harness.store.notes.first { $0.id == beta.id })
+        await gate.arm()
+        let deletion = Task { await harness.store.deleteNotes([betaSummary]) }
+        await gate.waitUntilEntered()
+        if cancel {
+            deletion.cancel()
+        } else {
+            harness.store.selectedNoteID = gamma.id
+            await harness.store.selectionChanged()
+        }
+        harness.store.updateEditorText("Latest current text")
+        await gate.release()
+        await deletion.value
+
+        #expect(FileManager.default.fileExists(atPath: beta.url.path) == cancel)
+        #expect(harness.store.selectedNoteID == (cancel ? alpha.id : gamma.id))
+        #expect(harness.store.editorText == "Latest current text")
+        #expect(harness.store.errorMessage == nil)
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: cancel ? alpha.url : gamma.url).markdown == "Latest current text")
+    }
+
+    @Test
+    func `creating a note flushes edits that arrive during the previous save`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("First edit")
+        await gate.arm()
+
+        let creation = Task { await harness.store.createNote(initialMarkdown: "New note") }
+        await gate.waitUntilEntered()
+        harness.store.updateEditorText("Latest edit café")
+        await gate.release()
+        await creation.value
+
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Latest edit café")
+        #expect(harness.store.selectedNoteID != alpha.id)
+        #expect(harness.store.editorText == "New note")
+        #expect(harness.store.errorMessage == nil)
+    }
+
+    @Test
+    func `creation save failure retains the editor and creates no note`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Pending Alpha")
+        let backupURL = try blockMarkdownWrites(to: alpha)
+
+        await harness.store.createNote(initialMarkdown: "Must not be created")
+        try restoreMarkdownWrites(to: alpha, backupURL: backupURL)
+
+        #expect(harness.store.selectedNoteID == alpha.id)
+        #expect(harness.store.editorText == "Pending Alpha")
+        #expect(harness.store.errorMessage != nil)
+        #expect(try harness.repository.listNotes().map(\.id) == [alpha.id])
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Pending Alpha")
+    }
+
+    @Test(arguments: [false, true])
+    func `superseded or cancelled creation never replaces a newer editor`(cancel: Bool) async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Saved Alpha")
+        await gate.arm()
+        let creation = Task { await harness.store.createNote(initialMarkdown: "Unwanted") }
+        await gate.waitUntilEntered()
+        if cancel {
+            creation.cancel()
+        } else {
+            harness.store.selectedNoteID = beta.id
+            await harness.store.selectionChanged()
+        }
+        harness.store.updateEditorText("Latest current text")
+        await gate.release()
+        await creation.value
+
+        #expect(harness.store.notes.count == 2)
+        #expect(harness.store.selectedNoteID == (cancel ? alpha.id : beta.id))
+        #expect(harness.store.editorText == "Latest current text")
+        #expect(harness.store.errorMessage == nil)
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: cancel ? alpha.url : beta.url).markdown == "Latest current text")
+    }
+
+    @Test
+    func `deleting another note preserves pending and concurrent editor text`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let betaSummary = try #require(harness.store.notes.first { $0.id == beta.id })
+        harness.store.updateEditorText("Pending Alpha")
+        await gate.arm()
+        let deletion = Task { await harness.store.deleteNotes([betaSummary]) }
+        await gate.waitUntilEntered()
+        harness.store.updateEditorText("Newest Alpha")
+        await gate.release()
+        await deletion.value
+
+        #expect(harness.store.selectedNoteID == alpha.id)
+        #expect(harness.store.editorText == "Newest Alpha")
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Alpha")
+        #expect(!FileManager.default.fileExists(atPath: beta.url.path))
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Newest Alpha")
+    }
+
+    @Test
+    func `deleting the selected dirty note does not require a successful save`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let summary = try #require(harness.store.selectedNoteSummary)
+        harness.store.updateEditorText("Deliberately discarded")
+        _ = try blockMarkdownWrites(to: alpha)
+
+        await harness.store.deleteNotes([summary])
+
+        #expect(!FileManager.default.fileExists(atPath: alpha.url.path))
+        #expect(harness.store.selectedNoteID == beta.id)
+        #expect(harness.store.editorText == "Beta")
+        #expect(harness.store.errorMessage == nil)
+    }
+
+    @Test
+    func `selection flushes typing that arrives after its first save`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("First edit")
+        harness.store.selectedNoteID = beta.id
+        await gate.arm()
+        let change = Task { await harness.store.selectionChanged() }
+        await gate.waitUntilEntered()
+        harness.store.updateEditorText("Last edit")
+        await gate.release()
+        await change.value
+
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Last edit")
+        #expect(try harness.repository.loadNote(at: beta.url).markdown == "Beta")
+        #expect(harness.store.selectedNoteID == beta.id)
+        #expect(harness.store.editorText == "Beta")
+    }
+
+    @Test
+    func `an older selection request cannot reload a newer selection of the same URL`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        let gamma = try harness.makeNote(markdown: "Gamma")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Saved Alpha")
+        harness.store.selectedNoteID = beta.id
+        await gate.arm()
+        let olderChange = Task { await harness.store.selectionChanged() }
+        await gate.waitUntilEntered()
+        harness.store.selectedNoteID = gamma.id
+        await harness.store.selectionChanged()
+        harness.store.selectedNoteID = beta.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Pending Beta")
+        await gate.release()
+        await olderChange.value
+
+        #expect(harness.store.selectedNoteID == beta.id)
+        #expect(harness.store.editorText == "Pending Beta")
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: beta.url).markdown == "Pending Beta")
+    }
+
+    @Test
+    func `clearing selection saves pending edits`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Pending Alpha")
+        harness.store.selectedNoteID = nil
+
+        await harness.store.selectionChanged()
+
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Pending Alpha")
+        #expect(harness.store.selectedNoteID == nil)
+        #expect(!harness.store.hasSelection)
+        #expect(harness.store.editorText.isEmpty)
+    }
+
+    @Test
+    func `failed selection save restores the previous selection and retains retryable text`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Pending Alpha")
+        let backupURL = try blockMarkdownWrites(to: alpha)
+        harness.store.selectedNoteID = beta.id
+
+        await harness.store.selectionChanged()
+        try restoreMarkdownWrites(to: alpha, backupURL: backupURL)
+
+        #expect(harness.store.selectedNoteID == alpha.id)
+        #expect(harness.store.editorText == "Pending Alpha")
+        #expect(harness.store.errorMessage != nil)
+        harness.store.selectedNoteID = beta.id
+        await harness.store.selectionChanged()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Pending Alpha")
+        #expect(harness.store.editorText == "Beta")
+    }
+
+    @Test
+    func `cancelled selection keeps the loaded note and newer typing`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("First edit")
+        harness.store.selectedNoteID = beta.id
+        await gate.arm()
+        let change = Task { await harness.store.selectionChanged() }
+        await gate.waitUntilEntered()
+        harness.store.updateEditorText("Latest edit")
+        change.cancel()
+        await gate.release()
+        await change.value
+
+        #expect(harness.store.selectedNoteID == alpha.id)
+        #expect(harness.store.editorText == "Latest edit")
+        #expect(harness.store.errorMessage == nil)
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Latest edit")
+    }
+
+    @Test(arguments: [false, true])
+    func `attachment deletion rejects a changed owner or cancellation`(cancel: Bool) async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let imported = try harness.repository.importImage(data: onePixelPNGData, into: alpha.url)
+        var linkedAlpha = alpha
+        linkedAlpha.markdown = "Alpha\n![](\(imported.source))"
+        try harness.repository.save(linkedAlpha)
+        let beta = try harness.makeNote(markdown: "Beta")
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let attachment = try #require(harness.store.attachments.first)
+        await gate.arm()
+        let deletion = Task { await harness.store.deleteAttachment(attachment) }
+        await gate.waitUntilEntered()
+        if cancel {
+            deletion.cancel()
+        } else {
+            harness.store.selectedNoteID = beta.id
+            await harness.store.selectionChanged()
+            harness.store.updateEditorText("Unrelated Beta edit")
+        }
+        await gate.release()
+        await deletion.value
+
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == linkedAlpha.markdown)
+        #expect(FileManager.default.fileExists(atPath: attachment.url.path))
+        #expect(harness.store.selectedNoteID == (cancel ? alpha.id : beta.id))
+        #expect(harness.store.editorText == (cancel ? linkedAlpha.markdown : "Unrelated Beta edit"))
+        #expect(harness.store.errorMessage == nil)
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: beta.url).markdown == (cancel ? "Beta" : "Unrelated Beta edit"))
+    }
+
+    @Test(arguments: [false, true])
+    func `attachment deletion preserves newer typing and removes newly inserted references`(relink: Bool) async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let imported = try harness.repository.importImage(data: onePixelPNGData, into: alpha.url)
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let attachment = try #require(harness.store.attachments.first)
+        #expect(!attachment.isLinked)
+        harness.store.updateEditorText("Draft\n![](\(imported.source))")
+        await gate.arm(skipping: 1)
+        let deletion = Task { await harness.store.deleteAttachment(attachment) }
+        await gate.waitUntilEntered()
+        let newerText = relink ? "Latest café\n![](\(imported.source))" : "Latest café"
+        harness.store.updateEditorText(newerText)
+        await gate.release()
+        await deletion.value
+
+        #expect(harness.store.editorText.contains("Latest café"))
+        #expect(!harness.store.editorText.contains(imported.source))
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == harness.store.editorText)
+        #expect(harness.store.attachments.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: attachment.url.path))
+        #expect(harness.store.errorMessage == nil)
+    }
+
+    @Test
+    func `attachment save failure keeps the asset and pending text retryable`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let imported = try harness.repository.importImage(data: onePixelPNGData, into: alpha.url)
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        let attachment = try #require(harness.store.attachments.first)
+        harness.store.updateEditorText("Latest Alpha\n![](\(imported.source))")
+        let backupURL = try blockMarkdownWrites(to: alpha)
+
+        await harness.store.deleteAttachment(attachment)
+        try restoreMarkdownWrites(to: alpha, backupURL: backupURL)
+
+        #expect(harness.store.editorText.contains("Latest Alpha"))
+        #expect(!harness.store.editorText.contains(imported.source))
+        #expect(FileManager.default.fileExists(atPath: attachment.url.path))
+        #expect(harness.store.errorMessage != nil)
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == harness.store.editorText)
+    }
+
+    #if os(macOS)
+    @Test(arguments: [false, true])
+    func `import finalization preserves newer edits without overriding a newer selection`(switchNote: Bool) async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let beta = try harness.makeNote(markdown: "Beta")
+        let sourceURL = harness.repository.rootURL.appendingPathComponent("import.md")
+        try Data("Imported body".utf8).write(to: sourceURL)
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("First Alpha edit")
+        await gate.arm()
+        let importing = Task { await harness.store.importNotes(from: [sourceURL]) }
+        await gate.waitUntilEntered()
+        harness.store.updateEditorText("Latest Alpha edit")
+        if switchNote {
+            harness.store.selectedNoteID = beta.id
+            await harness.store.selectionChanged()
+            harness.store.updateEditorText("Latest Beta edit")
+        }
+        await gate.release()
+        let importedURL = await importing.value
+
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Latest Alpha edit")
+        #expect(harness.store.notes.count == 3)
+        if switchNote {
+            #expect(importedURL == nil)
+            #expect(harness.store.selectedNoteID == beta.id)
+            #expect(harness.store.editorText == "Latest Beta edit")
+            await harness.store.saveNow()
+            #expect(try harness.repository.loadNote(at: beta.url).markdown == "Latest Beta edit")
+        } else {
+            #expect(importedURL != nil)
+            #expect(harness.store.selectedNoteID == importedURL)
+            #expect(harness.store.editorText == "Imported body")
+        }
+        #expect(harness.store.errorMessage == nil)
+    }
+
+    @Test
+    func `import save failure keeps the original editor and publishes the imported note`() async throws {
+        let gate = EditorTransitionGate()
+        let harness = try makeTransitionHarness(gate)
+        defer {
+            harness.cleanup()
+            Task { await gate.finish() }
+        }
+        let alpha = try harness.makeNote(markdown: "Alpha")
+        let sourceURL = harness.repository.rootURL.appendingPathComponent("import.md")
+        try Data("Imported body".utf8).write(to: sourceURL)
+        await harness.store.loadNotes()
+        harness.store.selectedNoteID = alpha.id
+        await harness.store.selectionChanged()
+        harness.store.updateEditorText("Pending Alpha")
+        let permissions = try #require(
+            FileManager.default.attributesOfItem(atPath: alpha.url.path)[.posixPermissions]
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: alpha.url.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: alpha.url.path)
+        }
+
+        let importedURL = await harness.store.importNotes(from: [sourceURL])
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: alpha.url.path)
+
+        #expect(importedURL == nil)
+        #expect(harness.store.selectedNoteID == alpha.id)
+        #expect(harness.store.editorText == "Pending Alpha")
+        #expect(harness.store.notes.contains { $0.previewText == "Imported body" })
+        #expect(harness.store.errorMessage != nil)
+        await harness.store.saveNow()
+        #expect(try harness.repository.loadNote(at: alpha.url).markdown == "Pending Alpha")
+    }
+    #endif
+
+    private func makeTransitionHarness(_ gate: EditorTransitionGate) throws -> NotesStoreHarness {
+        try makeHarness(
+            autosavePause: { await gate.pauseAutosave() },
+            editorTransitionPause: { await gate.pause() }
+        )
+    }
+
+    private func blockMarkdownWrites(to note: Note) throws -> URL {
+        let textURL = note.url.appendingPathComponent(TextBundleNoteRepository.textFilename)
+        let backupURL = note.url.appendingPathComponent("original.md")
+        try FileManager.default.moveItem(at: textURL, to: backupURL)
+        try FileManager.default.createDirectory(at: textURL, withIntermediateDirectories: false)
+        return backupURL
+    }
+
+    private func restoreMarkdownWrites(to note: Note, backupURL: URL) throws {
+        let textURL = note.url.appendingPathComponent(TextBundleNoteRepository.textFilename)
+        try FileManager.default.removeItem(at: textURL)
+        try FileManager.default.moveItem(at: backupURL, to: textURL)
+    }
+
     private func duplicatedTitle(_ title: String) -> String {
         String(
             localized: "duplicatedNoteTitle",
@@ -1366,7 +1915,8 @@ struct NotesStoreTests {
         autosavePause: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .milliseconds(500))
         },
-        autosaveCompletion: @escaping @Sendable () async -> Void = {}
+        autosaveCompletion: @escaping @Sendable () async -> Void = {},
+        editorTransitionPause: @escaping @Sendable () async -> Void = {}
     ) throws -> NotesStoreHarness {
         let rootURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1389,9 +1939,11 @@ struct NotesStoreTests {
                 repository: repository,
                 sortPreferenceStorage: sortStorage,
                 searchIndex: searchIndex,
+                storagePreferenceStorage: NoteStoragePreferenceStorage(userDefaults: userDefaults),
                 iCloudAvailability: { false },
                 autosavePause: autosavePause,
-                autosaveCompletion: autosaveCompletion
+                autosaveCompletion: autosaveCompletion,
+                editorTransitionPause: editorTransitionPause
             ),
             userDefaults: userDefaults,
             suiteName: suiteName
@@ -1573,5 +2125,59 @@ private actor AutosaveCompletionCounter {
         guard count < target else { return }
         self.target = target
         await withCheckedContinuation { waiter = $0 }
+    }
+}
+
+/// Suspends a chosen transition pass and holds autosaves until teardown, without timing assumptions.
+private actor EditorTransitionGate {
+    private var armed = false
+    private var skippedPasses = 0
+    private var entered = false
+    private var entryWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private var autosavesReleased = false
+    private var autosaveWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func arm(skipping passes: Int = 0) {
+        armed = true
+        skippedPasses = passes
+        entered = false
+    }
+
+    func pause() async {
+        guard armed else { return }
+        if skippedPasses > 0 {
+            skippedPasses -= 1
+            return
+        }
+        armed = false
+        entered = true
+        entryWaiter?.resume()
+        entryWaiter = nil
+        await withCheckedContinuation { releaseWaiter = $0 }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { entryWaiter = $0 }
+    }
+
+    func release() {
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+
+    func pauseAutosave() async {
+        guard !autosavesReleased else { return }
+        await withCheckedContinuation { autosaveWaiters.append($0) }
+    }
+
+    func finish() {
+        release()
+        autosavesReleased = true
+        for waiter in autosaveWaiters {
+            waiter.resume()
+        }
+        autosaveWaiters.removeAll()
     }
 }

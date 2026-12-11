@@ -57,34 +57,47 @@ enum MarkdownFormatting {
 
     /// Wraps the selection in strong-emphasis markers, or inserts an empty pair at the cursor.
     static func applyBoldResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
-        applyWrappedResult(to: text, selection: selection, prefix: "**", suffix: "**")
+        applyEmphasisResult(to: text, selection: selection, marker: "**")
     }
 
-    /// Wraps the selection in underscore emphasis markers while preserving the resulting selection.
+    /// Wraps the selection in emphasis markers that also work inside words.
     static func applyItalicResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
-        applyWrappedResult(to: text, selection: selection, prefix: "_", suffix: "_")
+        applyEmphasisResult(to: text, selection: selection, marker: "_")
     }
 
     /// Wraps the selection in strikethrough markers while preserving the resulting selection.
     static func applyStrikethroughResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
-        applyWrappedResult(to: text, selection: selection, prefix: "~~", suffix: "~~")
+        applyEmphasisResult(to: text, selection: selection, marker: "~~")
     }
 
     /// Applies inline code to one line, or a fenced code block to a multiline selection.
     static func applyCodeResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
-        guard text[selection].contains("\n") else {
-            return applyWrappedResult(to: text, selection: selection, prefix: "`", suffix: "`")
+        let selectedText = text[selection]
+        guard selectedText.contains(where: isLineBreak) else {
+            let delimiter = String(repeating: "`", count: longestBacktickRun(in: selectedText) + 1)
+            let needsPadding = selectedText.first == "`" || selectedText.last == "`"
+                || (selectedText.first == " " && selectedText.last == " " && selectedText.contains { $0 != " " })
+            let padding = needsPadding ? " " : ""
+            return applyWrappedResult(
+                to: text,
+                selection: selection,
+                prefix: delimiter + padding,
+                suffix: padding + delimiter
+            )
         }
 
         let lineRange = expandedSelectedLineRange(in: text, for: selection)
-        let replacement = "```\n\(text[lineRange])\n```"
+        let body = text[lineRange]
+        let fence = String(repeating: "`", count: max(3, longestBacktickRun(in: body) + 1))
+        let newline = lineBreak(in: text, near: lineRange.lowerBound)
+        let replacement = "\(fence)\(newline)\(body)\(newline)\(fence)"
 
         return resultReplacingLineRange(lineRange, in: text, with: replacement)
     }
 
     /// Inserts a Markdown link and places the cursor in the label or URL editing position.
     static func applyLinkResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
-        let selectedText = String(text[selection])
+        let selectedText = escapedLabel(text[selection])
         let replacement = "[\(selectedText)](https://)"
         var result = text
 
@@ -105,15 +118,17 @@ enum MarkdownFormatting {
     static func applyTableResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
         let insertionPoint = selection.lowerBound
         let suffix = text[insertionPoint...]
-        let leadingBreak = needsLeadingLineBreak(in: text, at: insertionPoint) ? "\n" : ""
-        let trailingBreak = suffix.isEmpty || suffix.hasPrefix("\n") ? "" : "\n"
-        let replacement = "\(leadingBreak)\(tableMarkdown)\(trailingBreak)"
+        let newline = lineBreak(in: text, near: insertionPoint)
+        let leadingBreak = needsLeadingLineBreak(in: text, at: insertionPoint) ? newline : ""
+        let trailingBreak = suffix.isEmpty || suffix.first.map(isLineBreak) == true ? "" : newline
+        let table = tableMarkdown.replacingOccurrences(of: "\n", with: newline)
+        let replacement = "\(leadingBreak)\(table)\(trailingBreak)"
         var result = text
 
         result.replaceSubrange(insertionPoint..<insertionPoint, with: replacement)
 
         let insertionOffset = text.distance(from: text.startIndex, to: insertionPoint)
-        let cursorOffset = insertionOffset + leadingBreak.count + tableMarkdown.count
+        let cursorOffset = insertionOffset + leadingBreak.count + table.count
         let cursor = result.index(result.startIndex, offsetBy: cursorOffset)
 
         return MarkdownFormattingResult(text: result, selection: cursor..<cursor)
@@ -126,7 +141,7 @@ enum MarkdownFormatting {
         source: String
     ) -> MarkdownFormattingResult {
         let selectedText = singleLineImageAltText(from: text[selection])
-        let imageMarkdown = "![\(selectedText)](\(source))"
+        let imageMarkdown = "![\(escapedLabel(selectedText))](\(source))"
         return applyBlockResult(to: text, selection: selection, content: imageMarkdown)
     }
 
@@ -137,7 +152,7 @@ enum MarkdownFormatting {
         label: String,
         source: String
     ) -> MarkdownFormattingResult {
-        let attachmentMarkdown = "[\(label)](\(source))"
+        let attachmentMarkdown = "[\(escapedLabel(label))](\(source))"
         return applyBlockResult(to: text, selection: selection, content: attachmentMarkdown)
     }
 
@@ -171,9 +186,10 @@ enum MarkdownFormatting {
     ) -> MarkdownFormattingResult {
         let insertionPoint = selection.lowerBound
         let suffix = text[selection.upperBound...]
-        let leadingBreak = needsLeadingLineBreak(in: text, at: insertionPoint) ? "\n" : ""
-        let suffixStartsOnNewLine = suffix.hasPrefix("\n")
-        let trailingBreak = suffixStartsOnNewLine ? "" : "\n"
+        let newline = lineBreak(in: text, near: insertionPoint)
+        let leadingBreak = needsLeadingLineBreak(in: text, at: insertionPoint) ? newline : ""
+        let suffixStartsOnNewLine = suffix.first.map(isLineBreak) == true
+        let trailingBreak = suffixStartsOnNewLine ? "" : newline
         let replacement = "\(leadingBreak)\(content)\(trailingBreak)"
         var result = text
 
@@ -221,10 +237,9 @@ enum MarkdownFormatting {
         }
 
         let lineRange = expandedSelectedLineRange(in: text, for: selection)
-        let lines = String(text[lineRange]).split(separator: "\n", omittingEmptySubsequences: false)
-        let replacement = lines
-            .map { todoLineTransformation(for: $0).text }
-            .joined(separator: "\n")
+        let replacement = transformingLines(text[lineRange]) { line, _ in
+            todoLineTransformation(for: line).text
+        }
 
         return resultReplacingLineRange(lineRange, in: text, with: replacement)
     }
@@ -257,7 +272,7 @@ enum MarkdownFormatting {
         return String(bytes: bytes, encoding: .utf8)
     }
 
-    /// Replaces heading syntax on each selected line with the requested level.
+    /// Replaces heading syntax on the line where the selection starts.
     static func applyHeadingResult(
         level: MarkdownHeadingLevel,
         to text: String,
@@ -275,26 +290,6 @@ enum MarkdownFormatting {
         let cursorOffset = selection.isEmpty
             ? lineStartOffset + level.markdownPrefix.count
             : lineStartOffset + replacement.count
-        let cursor = result.index(result.startIndex, offsetBy: cursorOffset)
-
-        return MarkdownFormattingResult(text: result, selection: cursor..<cursor)
-    }
-
-    /// Applies a symmetric wrapper and selects the inserted content rather than the markers.
-    private static func applyWrappedResult(
-        to text: String,
-        selection: Range<String.Index>,
-        prefix: String,
-        suffix: String
-    ) -> MarkdownFormattingResult {
-        let selectedText = String(text[selection])
-        let replacement = "\(prefix)\(selectedText)\(suffix)"
-        var result = text
-
-        result.replaceSubrange(selection, with: replacement)
-
-        let replacementOffset = selectedText.isEmpty ? prefix.count : replacement.count
-        let cursorOffset = text.distance(from: text.startIndex, to: selection.lowerBound) + replacementOffset
         let cursor = result.index(result.startIndex, offsetBy: cursorOffset)
 
         return MarkdownFormattingResult(text: result, selection: cursor..<cursor)
@@ -338,10 +333,9 @@ enum MarkdownFormatting {
         }
 
         let lineRange = expandedSelectedLineRange(in: text, for: selection)
-        let lines = String(text[lineRange]).split(separator: "\n", omittingEmptySubsequences: false)
-        let replacement = lines.map { line in
+        let replacement = transformingLines(text[lineRange]) { line, _ in
             line.hasPrefix(prefix) ? String(line) : "\(prefix)\(line)"
-        }.joined(separator: "\n")
+        }
 
         return resultReplacingLineRange(lineRange, in: text, with: replacement)
     }
@@ -360,10 +354,9 @@ enum MarkdownFormatting {
         }
 
         let lineRange = expandedSelectedLineRange(in: text, for: selection)
-        let lines = String(text[lineRange]).split(separator: "\n", omittingEmptySubsequences: false)
-        let replacement = lines.enumerated().map { index, line in
+        let replacement = transformingLines(text[lineRange]) { line, index in
             "\(index + 1). \(line)"
-        }.joined(separator: "\n")
+        }
 
         return resultReplacingLineRange(lineRange, in: text, with: replacement)
     }
@@ -410,9 +403,9 @@ enum MarkdownFormatting {
         in text: String,
         for range: Range<String.Index>
     ) -> Range<String.Index> {
-        let lower = text[..<range.lowerBound].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+        let lower = text[..<range.lowerBound].lastIndex(where: isLineBreak).map { text.index(after: $0) } ?? text.startIndex
         let upperBound = trimmedTrailingLineBreakUpperBound(for: range, in: text)
-        let upper = text[upperBound...].firstIndex(of: "\n") ?? text.endIndex
+        let upper = text[upperBound...].firstIndex(where: isLineBreak) ?? text.endIndex
 
         return lower..<upper
     }
@@ -429,7 +422,7 @@ enum MarkdownFormatting {
         }
 
         let previousIndex = text.index(before: range.upperBound)
-        guard text[previousIndex] == "\n" else {
+        guard isLineBreak(text[previousIndex]) else {
             return range.upperBound
         }
 
@@ -438,8 +431,8 @@ enum MarkdownFormatting {
 
     /// Returns the full logical line containing a source index.
     private static func lineRange(in text: String, containing index: String.Index) -> Range<String.Index> {
-        let lower = text[..<index].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-        let upper = text[index...].firstIndex(of: "\n") ?? text.endIndex
+        let lower = text[..<index].lastIndex(where: isLineBreak).map { text.index(after: $0) } ?? text.startIndex
+        let upper = text[index...].firstIndex(where: isLineBreak) ?? text.endIndex
         return lower..<upper
     }
 
@@ -449,28 +442,19 @@ enum MarkdownFormatting {
             return false
         }
 
-        return text[text.index(before: index)] != "\n"
+        return !isLineBreak(text[text.index(before: index)])
     }
 }
 
 extension MarkdownFormatting {
     /// Inserts a Mermaid fence and selects its editable diagram source.
     static func applyMermaidResult(to text: String, selection: Range<String.Index>) -> MarkdownFormattingResult {
-        let body = selection.isEmpty ? "flowchart TD\n    A --> B" : String(text[selection])
-        var longestBacktickRun = 0
-        var currentBacktickRun = 0
-        for character in body {
-            if character == "`" {
-                currentBacktickRun += 1
-                longestBacktickRun = max(longestBacktickRun, currentBacktickRun)
-            } else {
-                currentBacktickRun = 0
-            }
-        }
-        let fenceLength = max(3, longestBacktickRun + 1)
+        let newline = lineBreak(in: text, near: selection.lowerBound)
+        let body = selection.isEmpty ? "flowchart TD\(newline)    A --> B" : String(text[selection])
+        let fenceLength = max(3, longestBacktickRun(in: body[...]) + 1)
         let fence = String(repeating: "`", count: fenceLength)
-        let terminatedBody = body.hasSuffix("\n") ? body : body + "\n"
-        let content = "\(fence)mermaid\n\(terminatedBody)\(fence)"
+        let terminatedBody = body.last.map(isLineBreak) == true ? body : body + newline
+        let content = "\(fence)mermaid\(newline)\(terminatedBody)\(fence)"
         let result = applyBlockResult(to: text, selection: selection, content: content)
         let insertionOffset = text.distance(from: text.startIndex, to: selection.lowerBound)
         let leadingBreak = needsLeadingLineBreak(in: text, at: selection.lowerBound) ? 1 : 0
@@ -482,6 +466,122 @@ extension MarkdownFormatting {
 }
 
 private extension MarkdownFormatting {
+    /// Applies a wrapper, placing the caret inside empty markers or after selected content.
+    static func applyWrappedResult(
+        to text: String,
+        selection: Range<String.Index>,
+        prefix: String,
+        suffix: String
+    ) -> MarkdownFormattingResult {
+        let selectedText = String(text[selection])
+        let replacement = "\(prefix)\(selectedText)\(suffix)"
+        var result = text
+
+        result.replaceSubrange(selection, with: replacement)
+
+        let replacementOffset = selectedText.isEmpty ? prefix.count : replacement.count
+        let cursorOffset = text.distance(from: text.startIndex, to: selection.lowerBound) + replacementOffset
+        let cursor = result.index(result.startIndex, offsetBy: cursorOffset)
+
+        return MarkdownFormattingResult(text: result, selection: cursor..<cursor)
+    }
+
+    /// Keeps selected boundary whitespace outside delimiters without moving the final caret before it.
+    static func applyEmphasisResult(
+        to text: String,
+        selection: Range<String.Index>,
+        marker: String
+    ) -> MarkdownFormattingResult {
+        guard !selection.isEmpty else {
+            let delimiter = emphasisDelimiter(marker, in: text, selection: selection)
+            return applyWrappedResult(to: text, selection: selection, prefix: delimiter, suffix: delimiter)
+        }
+
+        let selectedText = text[selection]
+        guard let lower = selectedText.firstIndex(where: { !$0.isWhitespace }),
+              let last = selectedText.lastIndex(where: { !$0.isWhitespace })
+        else {
+            return MarkdownFormattingResult(text: text, selection: selection.upperBound..<selection.upperBound)
+        }
+
+        let upper = text.index(after: last)
+        let delimiter = emphasisDelimiter(marker, in: text, selection: lower..<upper)
+        let wrapped = applyWrappedResult(to: text, selection: lower..<upper, prefix: delimiter, suffix: delimiter)
+        let trailingCount = text.distance(from: upper, to: selection.upperBound)
+        let cursor = wrapped.text.index(wrapped.selection.upperBound, offsetBy: trailingCount)
+        return MarkdownFormattingResult(text: wrapped.text, selection: cursor..<cursor)
+    }
+
+    static func emphasisDelimiter(_ marker: String, in text: String, selection: Range<String.Index>) -> String {
+        guard marker == "_" else {
+            return marker
+        }
+        let lower = selection.lowerBound
+        let upper = selection.upperBound
+        let intraword = (lower > text.startIndex && !text[text.index(before: lower)].isWhitespace)
+            || (upper < text.endIndex && !text[upper].isWhitespace)
+        return intraword ? "*" : "_"
+    }
+
+    /// Escapes label syntax, including escapes and entities, so generated labels render literally.
+    static func escapedLabel(_ label: some StringProtocol) -> String {
+        var escaped = ""
+        for character in label {
+            if "\\[]`*_!<>&".contains(character) {
+                escaped.append("\\")
+            }
+            escaped.append(character)
+        }
+        return escaped
+    }
+
+    static func longestBacktickRun(in text: Substring) -> Int {
+        var longest = 0
+        var current = 0
+        for character in text {
+            if character == "`" {
+                current += 1
+                longest = max(longest, current)
+            } else {
+                current = 0
+            }
+        }
+        return longest
+    }
+
+    static func isLineBreak(_ character: Character) -> Bool {
+        character == "\n" || character == "\r\n" || character == "\r"
+    }
+
+    /// Uses a nearby source separator only for newly inserted lines; existing separators stay untouched.
+    static func lineBreak(in text: String, near index: String.Index) -> String {
+        if let previous = text[..<index].lastIndex(where: isLineBreak) {
+            return String(text[previous])
+        }
+        if let next = text[index...].firstIndex(where: isLineBreak) {
+            return String(text[next])
+        }
+        return "\n"
+    }
+
+    /// Transforms line content without splitting CRLF graphemes or normalizing mixed line endings.
+    static func transformingLines(
+        _ text: Substring,
+        transform: (Substring, Int) -> String
+    ) -> String {
+        var result = ""
+        var start = text.startIndex
+        var line = 0
+        for index in text.indices where isLineBreak(text[index]) {
+            result += transform(text[start..<index], line)
+            result.append(text[index])
+            start = text.index(after: index)
+            line += 1
+        }
+        result += transform(text[start...], line)
+        return result
+    }
+
     /// Resolves a one-based UTF-8 task location without converting Unicode source to character offsets.
     static func taskMarkerOffset(in bytes: [UInt8], marker: MarkdownTaskMarker) -> Int? {
         guard marker.line > 0, marker.column > 0 else {
@@ -491,10 +591,13 @@ private extension MarkdownFormatting {
         var line = 1
         var lineStart = 0
         while line < marker.line {
-            guard let newlineOffset = bytes[lineStart...].firstIndex(of: 10) else {
+            guard let newlineOffset = bytes[lineStart...].firstIndex(where: { $0 == 10 || $0 == 13 }) else {
                 return nil
             }
             lineStart = newlineOffset + 1
+            if bytes[newlineOffset] == 13, lineStart < bytes.count, bytes[lineStart] == 10 {
+                lineStart += 1
+            }
             line += 1
         }
 

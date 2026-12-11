@@ -262,7 +262,6 @@ private extension MarkdownEditor {
 
         let resultSnapshot = snapshot(for: result.selection, in: result.text)
         selectionStore.snapshot = resultSnapshot
-        selectionStore.lastNonEmptySnapshot = nil
         bridge.applyProgrammaticEdit?(result.text, resultSnapshot)
         text = result.text
         bridge.focusEditor?()
@@ -275,7 +274,6 @@ private extension MarkdownEditor {
             upperOffset: firstLineEndOffset
         )
         selectionStore.snapshot = firstLineSnapshot
-        selectionStore.lastNonEmptySnapshot = nil
         bridge.applyProgrammaticEdit?(text, firstLineSnapshot)
         bridge.focusEditor?()
     }
@@ -290,16 +288,10 @@ private extension MarkdownEditor {
     }
 
     private func formattingSelection(in plainText: String) -> Range<String.Index> {
-        let currentSnapshot = selectionStore.snapshot
-
-        if currentSnapshot.isEmpty, let lastNonEmptySelectionSnapshot = selectionStore.lastNonEmptySnapshot {
-            return range(from: lastNonEmptySelectionSnapshot, in: plainText)
-        }
-
-        return range(from: currentSnapshot, in: plainText)
+        currentSelection(in: plainText)
     }
 
-    /// Returns only the native editor's current selection, without restoring an older selection.
+    /// Resolves the native editor's current selection against the latest text.
     private func currentSelection(in plainText: String) -> Range<String.Index> {
         range(from: selectionStore.snapshot, in: plainText)
     }
@@ -318,18 +310,7 @@ private extension MarkdownEditor {
         from snapshot: MarkdownEditorSelectionSnapshot,
         in text: String
     ) -> Range<String.Index> {
-        let lowerOffset = min(max(snapshot.lowerOffset, 0), text.utf16.count)
-        let upperOffset = min(max(snapshot.upperOffset, lowerOffset), text.utf16.count)
-        let lowerBound = stringIndex(atUTF16Offset: lowerOffset, in: text)
-        let upperBound = stringIndex(atUTF16Offset: upperOffset, in: text)
-
-        return lowerBound..<upperBound
-    }
-
-    private func stringIndex(atUTF16Offset offset: Int, in text: String) -> String.Index {
-        let clampedOffset = min(max(offset, 0), text.utf16.count)
-        let utf16Index = text.utf16.index(text.utf16.startIndex, offsetBy: clampedOffset)
-        return String.Index(utf16Index, within: text) ?? text.endIndex
+        snapshot.range(in: text)
     }
 
     private func rangeDescription(
