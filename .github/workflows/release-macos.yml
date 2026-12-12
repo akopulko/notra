@@ -312,7 +312,7 @@ jobs:
           }
           jq -n --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" \
             --rawfile body "$RUNNER_TEMP/release-notes.md" \
-            '{tag_name: $tag, target_commitish: $commit, name: ("Notra " + $tag + " — Mac development build"),
+            '{tag_name: $tag, target_commitish: $commit, name: ("Notra " + $tag),
               body: $body, draft: true, prerelease: true}' > "$RUNNER_TEMP/release-request.json"
           gh api --method POST "repos/$GH_REPO/releases" \
             --input "$RUNNER_TEMP/release-request.json" > "$RUNNER_TEMP/draft.json"
