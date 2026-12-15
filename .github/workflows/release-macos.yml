@@ -1,4 +1,4 @@
-name: Release macOS development build
+name: Release macOS
 
 on:
   push:
@@ -59,6 +59,10 @@ jobs:
           ' "$RUNNER_TEMP/project.json")
           [[ "$RELEASE_TAG" == "v$version" ]] || {
             echo 'The tag must match the Notra Release marketing version.' >&2
+            exit 1
+          }
+          [[ -s ".github/release-notes/$RELEASE_TAG.md" ]] || {
+            echo 'Commit non-empty version-specific release notes before tagging.' >&2
             exit 1
           }
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
@@ -249,7 +253,7 @@ jobs:
             "$RUNNER_TEMP/signed-entitlements.plist" "$RUNNER_TEMP/signed-entitlements.json"
 
   publish:
-    name: Publish verified development prerelease
+    name: Publish verified release
     needs: [guard, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -261,6 +265,11 @@ jobs:
       RELEASE_TAG: ${{ github.ref_name }}
       RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
     steps:
+      - name: Check out validated release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.guard.outputs.commit }}
+          persist-credentials: false
       - name: Download distribution assets
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -281,19 +290,7 @@ jobs:
             exit 1
           }
           (cd release && sha256sum -c SHA256SUMS.txt)
-          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          ## Free Mac development build
-
-          Try Notra's editing and organisation features on an Apple silicon Mac (M1 or later) running macOS 26 or later. Intel Macs are not supported by this download.
-
-          - Notes are stored locally; this build does not include iCloud sync.
-          - Signed with an Apple Development certificate; **not notarised**. macOS may block the first launch.
-          - Extract the ZIP and install **Notra.app**. This build has the same bundle identifier as the App Store edition; do not keep both installed side by side.
-          - For per-app approval, see [Apple's Privacy & Security instructions](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). Do not disable Gatekeeper globally.
-          - Check the ZIP against `SHA256SUMS.txt` before installing. Notes do not automatically migrate between editions; back up complete TextBundles before transferring them.
-
-          [Get the full edition on the App Store](https://apps.apple.com/app/notra-markdown-notes/id6809414279) for Mac, iPhone, and iPad, with iCloud sync. One purchase; no subscription.
-          NOTES
+          cp ".github/release-notes/$RELEASE_TAG.md" "$RUNNER_TEMP/release-notes.md"
           # Recheck the remote tag after approval; never create or move a tag here.
           gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" > "$RUNNER_TEMP/remote-tag.json"
           while [[ "$(jq -r '.object.type' "$RUNNER_TEMP/remote-tag.json")" == tag ]]; do
@@ -313,7 +310,7 @@ jobs:
           jq -n --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" \
             --rawfile body "$RUNNER_TEMP/release-notes.md" \
             '{tag_name: $tag, target_commitish: $commit, name: ("Notra " + $tag),
-              body: $body, draft: true, prerelease: true}' > "$RUNNER_TEMP/release-request.json"
+              body: $body, draft: true, prerelease: false}' > "$RUNNER_TEMP/release-request.json"
           gh api --method POST "repos/$GH_REPO/releases" \
             --input "$RUNNER_TEMP/release-request.json" > "$RUNNER_TEMP/draft.json"
           jq -e '.draft == true and (.id | type) == "number"' "$RUNNER_TEMP/draft.json" >/dev/null
@@ -331,11 +328,11 @@ jobs:
             cmp "release/$filename" "$RUNNER_TEMP/published-assets/$filename"
           done
           (cd "$RUNNER_TEMP/published-assets" && sha256sum -c SHA256SUMS.txt)
-      - name: Publish complete prerelease
+      - name: Publish complete release
         env:
           RELEASE_ID: ${{ steps.draft.outputs.release_id }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || exit 1
           gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
-            -F draft=false -F prerelease=true >/dev/null
+            -F draft=false -F prerelease=false -f make_latest=true >/dev/null
