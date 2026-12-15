@@ -38,9 +38,10 @@ struct MarkdownEditorStateTests {
         fixture.update()
         fixture.replace(NSRange(location: 0, length: 1), with: "x")
         fixture.replace(NSRange(location: 8, length: 0), with: "!")
-        try await Task.sleep(for: .milliseconds(150))
+        let expectedColor = MarkdownTheme.light.editor.normalText.platformColor
+        try await fixture.waitForColor(expectedColor, at: 0)
         #expect(fixture.text == "x a\nbody!")
-        #expect(fixture.color(at: 0) == MarkdownTheme.light.editor.normalText.platformColor)
+        #expect(fixture.color(at: 0) == expectedColor)
     }
 
     @Test
@@ -49,8 +50,9 @@ struct MarkdownEditorStateTests {
         fixture.update()
         fixture.replace(NSRange(location: 0, length: 0), with: "# heading")
         fixture.update()
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(fixture.color(at: 0) == MarkdownTheme.light.color(for: .headingMarker).platformColor)
+        let expectedColor = MarkdownTheme.light.color(for: .headingMarker).platformColor
+        try await fixture.waitForColor(expectedColor, at: 0)
+        #expect(fixture.color(at: 0) == expectedColor)
     }
 
     @Test
@@ -106,6 +108,14 @@ private final class EditorFixture {
         textView.textStorage.replaceCharacters(in: range, with: replacement)
         coordinator.textViewDidChange(textView)
         #endif
+    }
+
+    func waitForColor(_ expectedColor: MarkdownPlatformColor, at offset: Int) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while color(at: offset) != expectedColor, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     func color(at offset: Int) -> MarkdownPlatformColor? {
