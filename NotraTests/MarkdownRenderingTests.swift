@@ -828,40 +828,111 @@ struct MarkdownRenderingTests {
     }
 
     @Test
-    func `preview model keeps most recent parse result`() async throws {
-        let model = MarkdownPreviewModel(parser: Self.delayedMarkdownParser)
+    func `preview model keeps most recent parse result`() async {
+        let gate = PreviewParseGate(markdown: "slow")
+        let model = MarkdownPreviewModel(parser: gate.parse)
 
-        model.update(markdown: "slow")
-        try await Task.sleep(for: .milliseconds(20))
-        model.update(markdown: "fast")
-
-        for _ in 0..<20 {
-            if parsedParagraphText(in: model.state) == "fast" {
-                break
-            }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-
+        let slowUpdate = model.update(markdown: "slow")
+        await gate.waitUntilStarted()
+        await model.update(markdown: "fast").value
         #expect(parsedParagraphText(in: model.state) == "fast")
-        try await Task.sleep(for: .milliseconds(250))
+
+        gate.release()
+        await slowUpdate.value
         #expect(parsedParagraphText(in: model.state) == "fast")
+        #expect(model.htmlDocument?.sourceMarkdown == "fast")
+    }
+
+    @Test
+    func `pending preview parse uses latest style and context without reusing old text`() async throws {
+        let markdown = "[Pending content](child)"
+        let gate = PreviewParseGate(markdown: markdown)
+        let model = MarkdownPreviewModel(parser: gate.parse)
+        await model.update(markdown: "Old content").value
+
+        let pendingUpdate = model.update(markdown: markdown)
+        await gate.waitUntilStarted()
+        let context = MarkdownRenderContext(
+            noteURL: URL(string: "https://example.com/new/"),
+            assetBaseURL: nil
+        )
+        let style = MarkdownStyle.notra(previewFontName: AppearanceFont.defaultName, theme: .dark)
+        let restyledUpdate = model.update(markdown: markdown, context: context, style: style)
+        gate.release()
+        await pendingUpdate.value
+        await restyledUpdate.value
+
+        let document = try #require(model.htmlDocument)
+        #expect(document.sourceMarkdown == markdown)
+        #expect(document.html.contains("Pending content"))
+        #expect(!document.html.contains("Old content"))
+        #expect(document.html.contains("href=\"https://example.com/new/child\""))
+        #expect(document.html.contains("color: #c0caf5"))
+        #expect(gate.parseCount == 1)
+
+        await model.update(markdown: markdown, style: .notra(previewFontName: AppearanceFont.defaultName)).value
+        #expect(gate.parseCount == 1)
+        #expect(model.htmlDocument?.sourceMarkdown == markdown)
+        #expect(model.htmlDocument?.html.contains("Pending content") == true)
+    }
+
+    @Test
+    func `initial pending preview style update never parses on main thread`() async {
+        let gate = PreviewParseGate(markdown: "Initial content")
+        let model = MarkdownPreviewModel(parser: gate.parse)
+        let initialUpdate = model.update(markdown: "Initial content")
+        await gate.waitUntilStarted()
+        let styleUpdate = model.update(
+            markdown: "Initial content",
+            style: .notra(previewFontName: AppearanceFont.defaultName, theme: .dark)
+        )
+        gate.release()
+        await initialUpdate.value
+        await styleUpdate.value
+
+        #expect(!gate.parsedOnMainThread)
+        #expect(gate.parseCount == 1)
+        #expect(parsedParagraphText(in: model.state) == "Initial content")
+        #expect(model.htmlDocument?.html.contains("color: #c0caf5") == true)
+    }
+
+    @Test
+    func `task events reject obsolete document revisions even when marker coordinates match`() throws {
+        let markdown = "- [ ] Task"
+        var renderer = MarkdownHTMLRenderer(
+            style: .notra(previewFontName: AppearanceFont.defaultName),
+            mode: .preview,
+            context: .empty
+        )
+        let parsed = SwiftMarkdownParser().parse(markdown)
+        let oldDocument = renderer.render(parsed, sourceMarkdown: markdown)
+        let currentDocument = renderer.render(parsed, sourceMarkdown: markdown)
+        let body: [String: Any] = [
+            "revision": oldDocument.revision,
+            "line": 1,
+            "column": 3,
+            "wasChecked": false,
+            "isChecked": true
+        ]
+
+        let accepted = try #require(MarkdownTaskToggleEvent(
+            body: body,
+            revision: oldDocument.revision,
+            isMainFrame: true
+        ))
+        #expect(accepted.marker == MarkdownTaskMarker(line: 1, column: 3, state: .unchecked))
+        #expect(accepted.state == .checked)
+        #expect(MarkdownTaskToggleEvent(body: body, revision: currentDocument.revision, isMainFrame: true) == nil)
+        #expect(MarkdownTaskToggleEvent(body: body, revision: oldDocument.revision, isMainFrame: false) == nil)
+        #expect(MarkdownTaskToggleEvent(body: body, revision: nil, isMainFrame: true) == nil)
+        var unversionedBody = body
+        unversionedBody.removeValue(forKey: "revision")
+        #expect(MarkdownTaskToggleEvent(body: unversionedBody, revision: currentDocument.revision, isMainFrame: true) == nil)
     }
 
     private struct ParsedLink: Equatable {
         let destination: String
         let label: String
-    }
-
-    private nonisolated static func delayedMarkdownParser(_ markdown: String) -> NotraMarkdownDocument {
-        if markdown == "slow" {
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-
-        return NotraMarkdownDocument(
-            blocks: [
-                .paragraph(id: markdown, [.text(markdown)])
-            ]
-        )
     }
 
     private func parsedParagraphText(in state: MarkdownPreviewModel.State) -> String? {
@@ -973,5 +1044,68 @@ struct MarkdownRenderingTests {
             }
         }
         .joined()
+    }
+}
+
+/// Suspends a synchronous parser off the main actor without depending on scheduler timing.
+private final nonisolated class PreviewParseGate: @unchecked Sendable {
+    private let markdown: String
+    private let condition = NSCondition()
+    private var started = false
+    private var released = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var count = 0
+    private var usedMainThread = false
+
+    init(markdown: String) {
+        self.markdown = markdown
+    }
+
+    var parseCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return count
+    }
+
+    var parsedOnMainThread: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return usedMainThread
+    }
+
+    func parse(_ markdown: String) -> NotraMarkdownDocument {
+        if markdown == self.markdown {
+            condition.lock()
+            count += 1
+            usedMainThread = usedMainThread || Thread.isMainThread
+            started = true
+            startWaiter?.resume()
+            startWaiter = nil
+            // Let a broken main-actor fallback finish so the assertion can report it.
+            while !released, !Thread.isMainThread {
+                condition.wait()
+            }
+            condition.unlock()
+        }
+        return SwiftMarkdownParser().parse(markdown)
+    }
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if started {
+                continuation.resume()
+            } else {
+                startWaiter = continuation
+            }
+            condition.unlock()
+        }
+    }
+
+    func release() {
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
     }
 }

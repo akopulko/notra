@@ -7,6 +7,8 @@ struct MarkdownHTMLDocument: Equatable {
     let html: String
     let assets: [String: URL]
     let includedImageURLs: Set<URL>
+    let revision: String
+    let sourceMarkdown: String?
 }
 
 /// Defines the two HTML surfaces while keeping their source Markdown semantics identical.
@@ -35,7 +37,7 @@ struct MarkdownHTMLRenderer {
     }
 
     /// Builds a full document so WebKit owns one continuous selection and print layout surface.
-    mutating func render(_ document: NotraMarkdownDocument) -> MarkdownHTMLDocument {
+    mutating func render(_ document: NotraMarkdownDocument, sourceMarkdown: String? = nil) -> MarkdownHTMLDocument {
         headingAnchorCounts.removeAll(keepingCapacity: true)
         headingAnchorIDs.removeAll(keepingCapacity: true)
         headingAnchorsBySlug.removeAll(keepingCapacity: true)
@@ -47,14 +49,17 @@ struct MarkdownHTMLRenderer {
         let modeAttribute = mode == .pdf ? "pdf" : "preview"
         let runtime = hasMermaidBlocks ? "<script src=\"notra-mermaid://bundle/mermaid.min.js\"></script>" : ""
         let head = "<meta charset=\"utf-8\">\(viewportMetadata)\(stylesheet)"
+        let revision = UUID().uuidString
         let html = """
-        <!doctype html><html data-notra-render-mode="\(modeAttribute)">
+        <!doctype html><html data-notra-render-mode="\(modeAttribute)" data-notra-document-revision="\(revision)">
         <head>\(head)</head><body>\(bodyContent)\(runtime)</body></html>
         """
         return MarkdownHTMLDocument(
             html: html,
             assets: assets,
-            includedImageURLs: includedImageURLs
+            includedImageURLs: includedImageURLs,
+            revision: revision,
+            sourceMarkdown: sourceMarkdown
         )
     }
 }

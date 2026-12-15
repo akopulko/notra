@@ -208,8 +208,10 @@ extension TextBundleNoteRepository {
     /// Sanitizes an imported name and appends a numeric suffix on case-insensitive collisions.
     private nonisolated func uniqueAssetFilename(preferredName: String, in assetsURL: URL) throws -> String {
         let sanitizedName = sanitizedFilename(preferredName)
-        let existingNames = try Set(FileManager.default.contentsOfDirectory(atPath: assetsURL.path(percentEncoded: false))
-            .map { $0.lowercased() })
+        let existingNames = try Set(
+            FileManager.default.contentsOfDirectory(atPath: assetsURL.path(percentEncoded: false))
+                .map { $0.lowercased() }
+        )
 
         guard existingNames.contains(sanitizedName.lowercased()) else {
             return sanitizedName

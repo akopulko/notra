@@ -20,14 +20,14 @@ struct MarkdownPreview: View {
     let context: MarkdownRenderContext
     var tags: [NoteTag] = []
     let attachments: [TextBundleAsset]
-    let toggleTask: (MarkdownTaskMarker, MarkdownTaskState) -> Void
+    let toggleTask: (MarkdownTaskMarker, MarkdownTaskState, String) -> Void
 
     init(
         markdown: String,
         context: MarkdownRenderContext,
         tags: [NoteTag] = [],
         attachments: [TextBundleAsset] = [],
-        toggleTask: @escaping (MarkdownTaskMarker, MarkdownTaskState) -> Void
+        toggleTask: @escaping (MarkdownTaskMarker, MarkdownTaskState, String) -> Void
     ) {
         self.markdown = markdown
         self.context = context

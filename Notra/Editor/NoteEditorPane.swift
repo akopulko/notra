@@ -59,6 +59,7 @@ struct NoteEditorPane: View {
     #if os(iOS)
     @State private var selectedImageItem: PhotosPickerItem?
     @State private var isImagePickerPresented = false
+    @State private var imagePickerNoteID: URL?
     #endif
 
     var body: some View {
@@ -135,7 +136,8 @@ struct NoteEditorPane: View {
     }
 
     private var preview: some View {
-        MarkdownPreview(
+        let noteID = store.selectedNoteURL
+        return MarkdownPreview(
             markdown: store.editorText,
             context: .textBundle(noteURL: store.selectedNoteURL),
             tags: store.selectedNoteTags,
@@ -143,9 +145,13 @@ struct NoteEditorPane: View {
                 from: store.attachments,
                 markdown: store.editorText,
                 noteURL: store.selectedNoteURL
-            ),
-            toggleTask: store.toggleTask
-        )
+            )
+        ) { marker, state, expectedMarkdown in
+            guard store.selectedNoteID == noteID, store.selectedNoteURL == noteID else {
+                return
+            }
+            store.toggleTask(marker, to: state, expectedMarkdown: expectedMarkdown)
+        }
         .id(store.selectedNoteID)
     }
 
@@ -282,8 +288,11 @@ struct NoteEditorPane: View {
             isPresented: $isImagePickerPresented,
             selection: $selectedImageItem
         ) { item in
+            guard let noteID = imagePickerNoteID else {
+                return
+            }
             Task {
-                await importImage(from: item)
+                await importImage(from: item, noteID: noteID)
             }
         }
     }
@@ -296,12 +305,19 @@ private extension NoteEditorPane {
     }
 
     private func insertAttachment(_ attachment: TextBundleAsset) {
-        guard !attachment.isLinked else {
+        guard !attachment.isLinked,
+              let noteID = store.selectedNoteURL,
+              store.selectedNoteID == noteID,
+              store.attachments.contains(attachment)
+        else {
             return
         }
 
         isEditing = true
         Task { @MainActor in
+            guard store.selectedNoteID == noteID, store.selectedNoteURL == noteID, isEditing else {
+                return
+            }
             insertMarkdownReference(
                 for: attachment.kind,
                 source: attachment.markdownSource,
@@ -366,6 +382,7 @@ private extension NoteEditorPane {
 
     private func presentImagePicker() {
         #if os(iOS)
+        imagePickerNoteID = store.selectedNoteURL
         AppLog.info("Presenting image photo picker")
         isImagePickerPresented = true
         #else
@@ -385,13 +402,25 @@ private extension NoteEditorPane {
     }
 
     #if os(iOS)
-    private func importImage(from item: PhotosPickerItem) async {
-        defer { selectedImageItem = nil }
+    private func importImage(from item: PhotosPickerItem, noteID: URL) async {
+        defer {
+            if selectedImageItem == item {
+                selectedImageItem = nil
+            }
+        }
 
         do {
             AppLog.info("Loading selected photo picker image data")
             guard let data = try await item.loadTransferable(type: Data.self) else {
                 AppLog.warning("Photo picker returned no image data")
+                return
+            }
+            guard !Task.isCancelled,
+                  store.selectedNoteID == noteID,
+                  store.selectedNoteURL == noteID,
+                  !store.isChangingStorage,
+                  isEditing
+            else {
                 return
             }
             AppLog.info("Loaded photo picker image data; bytes=\(data.count)")
@@ -407,6 +436,9 @@ private extension NoteEditorPane {
             )
             AppLog.info("Queued image markdown insertion; source=\(importedAsset.source)")
         } catch {
+            guard store.selectedNoteID == noteID, store.selectedNoteURL == noteID, !Task.isCancelled else {
+                return
+            }
             AppLog.error("Failed to import photo picker image: \(error.localizedDescription)")
             store.errorMessage = error.localizedDescription
         }
@@ -414,7 +446,13 @@ private extension NoteEditorPane {
     #endif
 
     private func importAttachmentFromSelectionRequest() {
-        guard let url = attachmentSelectionRequest.url else {
+        guard let url = attachmentSelectionRequest.url,
+              let noteID = attachmentSelectionRequest.noteID,
+              store.selectedNoteID == noteID,
+              store.selectedNoteURL == noteID,
+              !store.isChangingStorage,
+              isEditing
+        else {
             return
         }
 

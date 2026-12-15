@@ -16,7 +16,7 @@ struct MarkdownWebPreview: View {
     let markdown: String
     let context: MarkdownRenderContext
     let style: MarkdownStyle
-    let toggleTask: (MarkdownTaskMarker, MarkdownTaskState) -> Void
+    let toggleTask: (MarkdownTaskMarker, MarkdownTaskState, String) -> Void
 
     var body: some View {
         Group {
@@ -30,7 +30,10 @@ struct MarkdownWebPreview: View {
                         openURL: { url in
                             openURL(url)
                         },
-                        toggleTask: toggleTask
+                        toggleTask: { marker, state in
+                            guard let source = document.sourceMarkdown, source == markdown else { return }
+                            toggleTask(marker, state, source)
+                        }
                     )
                 } else {
                     Color.clear
@@ -65,6 +68,7 @@ private struct MarkdownWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.updateCallbacks(openURL: openURL, toggleTask: toggleTask)
         context.coordinator.update(document: document, in: webView)
     }
 
@@ -90,6 +94,7 @@ private struct MarkdownWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        context.coordinator.updateCallbacks(openURL: openURL, toggleTask: toggleTask)
         context.coordinator.update(document: document, in: webView)
     }
 
@@ -123,12 +128,41 @@ private final class MarkdownPreviewWebView: WKWebView {
 }
 #endif
 
+/// Decodes task edits only from the main frame of the currently requested HTML document.
+struct MarkdownTaskToggleEvent {
+    let marker: MarkdownTaskMarker
+    let state: MarkdownTaskState
+
+    init?(body: Any, revision: String?, isMainFrame: Bool) {
+        guard isMainFrame,
+              let revision,
+              let body = body as? [String: Any],
+              body["revision"] as? String == revision,
+              let line = body["line"] as? Int,
+              let column = body["column"] as? Int,
+              let wasChecked = body["wasChecked"] as? Bool,
+              let isChecked = body["isChecked"] as? Bool,
+              line > 0,
+              column > 0
+        else {
+            return nil
+        }
+        marker = MarkdownTaskMarker(
+            line: line,
+            column: column,
+            state: wasChecked ? .checked : .unchecked
+        )
+        state = isChecked ? .checked : .unchecked
+    }
+}
+
 /// Owns WebKit delegates and local-resource policy for both SwiftUI platform wrappers.
 final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private let assetHandler = MarkdownWebAssetHandler()
-    private let openURL: (URL) -> Void
-    private let toggleTask: (MarkdownTaskMarker, MarkdownTaskState) -> Void
+    private var openURL: (URL) -> Void
+    private var toggleTask: (MarkdownTaskMarker, MarkdownTaskState) -> Void
     private var renderedHTML: String?
+    private var renderedRevision: String?
     private var documentGeneration = 0
     private struct PreviewState {
         let scrollOffset: Double
@@ -140,6 +174,14 @@ final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
     static let taskToggleMessageName = "notraTaskToggle"
 
     init(
+        openURL: @escaping (URL) -> Void,
+        toggleTask: @escaping (MarkdownTaskMarker, MarkdownTaskState) -> Void
+    ) {
+        self.openURL = openURL
+        self.toggleTask = toggleTask
+    }
+
+    func updateCallbacks(
         openURL: @escaping (URL) -> Void,
         toggleTask: @escaping (MarkdownTaskMarker, MarkdownTaskState) -> Void
     ) {
@@ -208,6 +250,7 @@ final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
 
     /// Passes only validated task-checkbox state changes from the generated document to Swift.
     private static let taskCheckboxScript = """
+    const notraTaskDocumentRevision = document.documentElement.dataset.notraDocumentRevision;
     document.addEventListener('change', function(event) {
         const checkbox = event.target;
         if (!(checkbox instanceof HTMLInputElement)) return;
@@ -217,6 +260,7 @@ final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
         const wasChecked = checkbox.dataset.notraTaskState === 'checked';
         if (!Number.isInteger(line) || line < 1 || !Number.isInteger(column) || column < 1) return;
         window.webkit.messageHandlers.notraTaskToggle.postMessage({
+            revision: notraTaskDocumentRevision,
             line: line,
             column: column,
             wasChecked: wasChecked,
@@ -233,6 +277,7 @@ final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
             return
         }
         renderedHTML = document.html
+        renderedRevision = document.revision
         documentGeneration += 1
         let generation = documentGeneration
         guard previousHTML != nil else {
@@ -283,6 +328,7 @@ final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
 
     func cancelPendingReadiness() {
         documentGeneration += 1
+        renderedRevision = nil
         pendingPreviewState = nil
     }
 
@@ -342,23 +388,15 @@ final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
 
     func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == Self.taskToggleMessageName,
-              let body = message.body as? [String: Any],
-              let line = body["line"] as? Int,
-              let column = body["column"] as? Int,
-              let wasChecked = body["wasChecked"] as? Bool,
-              let isChecked = body["isChecked"] as? Bool,
-              line > 0,
-              column > 0
+              let event = MarkdownTaskToggleEvent(
+                  body: message.body,
+                  revision: renderedRevision,
+                  isMainFrame: message.frameInfo.isMainFrame
+              )
         else {
             return
         }
-
-        let marker = MarkdownTaskMarker(
-            line: line,
-            column: column,
-            state: wasChecked ? .checked : .unchecked
-        )
-        toggleTask(marker, isChecked ? .checked : .unchecked)
+        toggleTask(event.marker, event.state)
     }
 
     func webView(

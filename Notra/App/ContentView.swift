@@ -28,6 +28,7 @@ struct ContentView: View {
     @State private var attachmentSelectionRequest = MarkdownAttachmentSelectionRequest.empty
     /// Presentation state for the shared attachment file importer.
     @State private var isAttachmentFileImporterPresented = false
+    @State private var attachmentImporterNoteID: URL?
     /// Keeps one export task active so repeated menu requests cannot overlap.
     @State private var exportTask: Task<Void, Never>?
     @State private var sharePresenter = NoteSharePresenter()
@@ -297,24 +298,6 @@ struct ContentView: View {
         }
     }
 
-    /// Builds the importer modifier while keeping imported URLs in the root content state.
-    private var attachmentFileImporter: AttachmentFileImporterModifier {
-        AttachmentFileImporterModifier(isPresented: $isAttachmentFileImporterPresented) { url in
-            attachmentSelectionRequest = MarkdownAttachmentSelectionRequest(
-                id: attachmentSelectionRequest.id + 1,
-                url: url
-            )
-        } onError: { error in
-            store.errorMessage = error.localizedDescription
-        }
-    }
-
-    /// Requests platform file selection for an attachment link.
-    private func presentAttachmentFileImporter() {
-        AppLog.info("Presenting attachment file importer from root content")
-        isAttachmentFileImporterPresented = true
-    }
-
     private func requestExport(_ note: NoteSummary, _ action: NoteExportAction) {
         guard !commandContext.isEditing, exportTask == nil else {
             return
@@ -392,6 +375,37 @@ struct ContentView: View {
 }
 
 private extension ContentView {
+    /// Builds the importer modifier while keeping imported URLs in the root content state.
+    private var attachmentFileImporter: AttachmentFileImporterModifier {
+        AttachmentFileImporterModifier(isPresented: $isAttachmentFileImporterPresented) { url in
+            guard let noteID = attachmentImporterNoteID,
+                  store.selectedNoteID == noteID,
+                  store.selectedNoteURL == noteID,
+                  commandContext.isEditing,
+                  !store.isChangingStorage
+            else {
+                return
+            }
+            attachmentSelectionRequest = MarkdownAttachmentSelectionRequest(
+                id: attachmentSelectionRequest.id + 1,
+                url: url,
+                noteID: noteID
+            )
+        } onError: { error in
+            store.errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Requests platform file selection for an attachment link.
+    private func presentAttachmentFileImporter() {
+        guard let noteID = store.selectedNoteURL, store.selectedNoteID == noteID else {
+            return
+        }
+        attachmentImporterNoteID = noteID
+        AppLog.info("Presenting attachment file importer from root content")
+        isAttachmentFileImporterPresented = true
+    }
+
     /// Opens a successfully duplicated note in preview without disturbing a newer selection.
     private func duplicateNote(_ note: NoteSummary) {
         Task { @MainActor in

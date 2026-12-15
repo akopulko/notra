@@ -494,6 +494,7 @@ extension MarkdownNativeTextEditor {
             }
 
             lastText = newText
+            recordSelection(textView.selectedRange)
             let edit = pendingTextEdit
             pendingTextEdit = nil
             scheduleHighlight(for: newText, edit: edit)
@@ -550,9 +551,7 @@ extension MarkdownNativeTextEditor {
 
         private func refreshHighlight() {
             cancelDeferredHighlight()
-            guard !cache.isEmpty else {
-                return
-            }
+            cache.updateText(textView.text ?? "")
 
             let font = currentFont
             cache.applyColors(
@@ -568,6 +567,7 @@ extension MarkdownNativeTextEditor {
 
         /// Coalesces native typing so syntax parsing cannot consume every input event.
         private func scheduleHighlight(for text: String, edit: MarkdownTextEdit?) {
+            let incrementalEdit = highlightTask == nil ? edit : nil
             highlightTask?.cancel()
             highlightGeneration &+= 1
             let generation = highlightGeneration
@@ -575,9 +575,12 @@ extension MarkdownNativeTextEditor {
                 try? await Task.sleep(for: .milliseconds(75))
                 guard !Task.isCancelled,
                       let self,
-                      generation == highlightGeneration,
-                      let changedRange = cache.updateText(text, edit: edit)
+                      generation == highlightGeneration
                 else {
+                    return
+                }
+                highlightTask = nil
+                guard let changedRange = cache.updateText(text, edit: incrementalEdit) else {
                     return
                 }
 

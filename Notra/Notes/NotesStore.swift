@@ -30,6 +30,9 @@ final class NotesStore {
     /// Signals completion of deferred work so tests can coordinate cancellation without timing delays.
     @ObservationIgnored
     private let autosaveCompletion: @Sendable () async -> Void
+    /// Injectable write-drain suspension for deterministic editor-transition regression tests.
+    @ObservationIgnored
+    private let editorTransitionPause: @Sendable () async -> Void
     /// Search is actor-isolated because SQLite access must not run on the main actor.
     @ObservationIgnored
     private let searchIndex: SQLiteNoteSearchIndex
@@ -49,7 +52,14 @@ final class NotesStore {
     /// Debounced content statistics so inspector rendering does not parse Markdown on each keystroke.
     var selectedNoteStatistics = NoteStatistics(markdown: "")
     /// Stable URL identity of the note selected by the split view.
-    var selectedNoteID: URL?
+    var selectedNoteID: URL? {
+        didSet {
+            if selectedNoteID != oldValue {
+                selectionGeneration &+= 1
+            }
+        }
+    }
+
     /// Current editor text, which may be newer than the last persisted note on disk.
     var editorText = ""
     /// Drives the initial loading indicator while the repository is being read.
@@ -93,6 +103,9 @@ final class NotesStore {
     /// Identifies the newest whole-library load so superseded work cannot hide its loading state.
     @ObservationIgnored
     private var libraryLoadIdentifier: UInt64 = 0
+    /// Invalidates suspended transitions even when selection moves away and back to the same URL.
+    @ObservationIgnored
+    private var selectionGeneration: UInt64 = 0
     /// Monotonic editor identity used to discard save work superseded by newer typing.
     @ObservationIgnored
     private var editorRevision: UInt64 = 0
@@ -120,7 +133,8 @@ final class NotesStore {
         autosavePause: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .milliseconds(500))
         },
-        autosaveCompletion: @escaping @Sendable () async -> Void = {}
+        autosaveCompletion: @escaping @Sendable () async -> Void = {},
+        editorTransitionPause: @escaping @Sendable () async -> Void = {}
     ) {
         self.repository = repository
         self.repositoryFactory = repositoryFactory
@@ -130,6 +144,7 @@ final class NotesStore {
         self.iCloudAvailability = iCloudAvailability
         self.autosavePause = autosavePause
         self.autosaveCompletion = autosaveCompletion
+        self.editorTransitionPause = editorTransitionPause
         self.searchIndex = searchIndex ?? SQLiteNoteSearchIndex.production()
         self.sortPreferenceStorage = sortPreferenceStorage
         self.storagePreferenceStorage = storagePreferenceStorage
@@ -281,15 +296,21 @@ final class NotesStore {
             errorMessage = error.localizedDescription
         }
     }
+}
 
+extension NotesStore {
     /// Creates, selects, and immediately indexes a new TextBundle with the requested starting content.
     func createNote(initialMarkdown: String = "") async {
-        guard canMutateNotes else {
+        guard canMutateNotes, !Task.isCancelled else {
             return
         }
         AppLog.info("Creating note")
         let generation = repositoryGeneration
+        let selection = selectionGeneration
         do {
+            guard try await flushCurrentNoteIfNeeded(generation: generation, selection: selection) else {
+                return
+            }
             let note = try repository.createNote(initialMarkdown: initialMarkdown)
             try refreshNotes()
             try select(note)
@@ -298,7 +319,7 @@ final class NotesStore {
             }
             AppLog.info("Created note: \(logName(for: note.url))")
         } catch {
-            guard isCurrentRepository(generation) else {
+            guard !Task.isCancelled, isCurrentRepository(generation) else {
                 return
             }
             AppLog.error("Failed to create note: \(error.localizedDescription)")
@@ -314,7 +335,7 @@ final class NotesStore {
 
     /// Deletes summaries, repairs selection, and removes their search entries.
     func deleteNotes(_ summaries: [NoteSummary]) async {
-        guard canMutateNotes else {
+        guard canMutateNotes, !Task.isCancelled else {
             return
         }
         guard !summaries.isEmpty else {
@@ -324,36 +345,63 @@ final class NotesStore {
 
         AppLog.info("Deleting \(summaries.count) notes")
         let generation = repositoryGeneration
+        let deletedIDs = Set(summaries.map(\.id))
         do {
-            cancelDeferredWork()
-            await autosaveWorker.finishPendingWrites()
+            guard await prepareForNoteDeletion(deletedIDs, generation: generation) else {
+                return
+            }
             let nextSelectionID = replacementSelectionID(afterDeleting: summaries)
             for summary in summaries {
                 try repository.delete(summary)
+                AppLog.info("Deleted note: \(logName(for: summary.url))")
+            }
+            // Repair editor state before any index suspension permits another selection.
+            try refreshNotes()
+            if let selectedNote, deletedIDs.contains(selectedNote.id) {
+                if let nextSelectionID {
+                    try selectNote(id: nextSelectionID)
+                } else {
+                    selectedNoteID = nil
+                    clearSelection()
+                }
+            } else if let selectedNoteID, deletedIDs.contains(selectedNoteID) {
+                self.selectedNoteID = selectedNote?.id
+            }
+            for summary in summaries {
                 guard await removeFromSearchIndex(noteID: summary.id, generation: generation) else {
                     return
                 }
-                AppLog.info("Deleted note: \(logName(for: summary.url))")
-            }
-            guard isCurrentRepository(generation) else {
-                return
-            }
-            try refreshNotes()
-            if let selectedNote, summaries.contains(where: { $0.id == selectedNote.id }) {
-                selectedNoteID = nextSelectionID
-            }
-            if let nextID = selectedNoteID {
-                try selectNote(id: nextID)
-            } else {
-                clearSelection()
             }
             AppLog.info("Delete completed; remaining notes: \(notes.count)")
         } catch {
-            guard isCurrentRepository(generation) else {
+            guard !Task.isCancelled, isCurrentRepository(generation) else {
                 return
             }
             AppLog.error("Failed to delete notes: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Drains writes without persisting a selected note that is about to be discarded.
+    private func prepareForNoteDeletion(_ deletedIDs: Set<URL>, generation: UInt64) async -> Bool {
+        while true {
+            let selection = selectionGeneration
+            let noteID = selectedNote?.id
+            let deletesLoadedNote = noteID.map { deletedIDs.contains($0) } ?? false
+            if deletesLoadedNote {
+                cancelDeferredWork()
+            }
+            let revision = editorRevision
+            await finishPendingEditorWrites()
+            guard !Task.isCancelled, isCurrentRepository(generation), !isChangingStorage else {
+                return false
+            }
+            guard selectionGeneration == selection, selectedNote?.id == noteID else {
+                continue
+            }
+            if !deletesLoadedNote || editorRevision == revision {
+                return true
+            }
         }
     }
 
@@ -362,22 +410,32 @@ final class NotesStore {
         guard canMutateNotes else {
             return
         }
-        guard let selectedNoteID else {
-            AppLog.info("Clearing note selection")
-            clearSelection()
+        let requestedID = selectedNoteID
+        guard requestedID != selectedNote?.id else {
             return
         }
 
-        AppLog.info("Changing selection to \(logName(for: selectedNoteID))")
+        AppLog.info("Changing selection to \(logName(for: requestedID))")
         let generation = repositoryGeneration
+        let selection = selectionGeneration
         do {
-            try await saveCurrentNoteIfNeeded(generation: generation)
-            guard isCurrentRepository(generation) else {
+            guard try await flushCurrentNoteIfNeeded(generation: generation, selection: selection) else {
+                if isCurrentRepository(generation), selectionGeneration == selection, !isChangingStorage {
+                    selectedNoteID = selectedNote?.id
+                }
                 return
             }
-            try selectNote(id: selectedNoteID)
+            if let requestedID {
+                try selectNote(id: requestedID)
+            } else {
+                clearSelection()
+            }
         } catch {
-            guard isCurrentRepository(generation) else {
+            guard isCurrentRepository(generation), selectionGeneration == selection, !isChangingStorage else {
+                return
+            }
+            selectedNoteID = selectedNote?.id
+            guard !Task.isCancelled else {
                 return
             }
             AppLog.error("Failed to change selection: \(error.localizedDescription)")
@@ -397,8 +455,10 @@ final class NotesStore {
     }
 
     /// Applies a preview checkbox change through the same Markdown update and deferred-save path as editing.
-    func toggleTask(_ marker: MarkdownTaskMarker, to state: MarkdownTaskState) {
+    func toggleTask(_ marker: MarkdownTaskMarker, to state: MarkdownTaskState, expectedMarkdown: String) {
         guard canMutateNotes,
+              selectedNoteID == selectedNote?.id,
+              editorText == expectedMarkdown,
               let updatedMarkdown = MarkdownFormatting.togglingTask(
                   in: editorText,
                   marker: marker,
@@ -441,6 +501,7 @@ extension NotesStore {
         isImportingNotes = true
         defer { isImportingNotes = false }
         let generation = repositoryGeneration
+        let selection = selectionGeneration
         var failures: [String] = []
         var lastCreatedURL: URL?
 
@@ -462,6 +523,7 @@ extension NotesStore {
               let finalization = await finalizeImportedNotes(
                   lastCreatedURL: lastCreatedURL,
                   generation: generation,
+                  selection: selection,
                   failures: failures
               ),
               isCurrentImportBatch(generation)
@@ -502,13 +564,14 @@ extension NotesStore {
     private func finalizeImportedNotes(
         lastCreatedURL: URL?,
         generation: UInt64,
+        selection: UInt64,
         failures initialFailures: [String]
     ) async -> (selectedURL: URL?, failures: [String])? {
         var failures = initialFailures
-        var canSelectImportedNote = lastCreatedURL != nil
-        if lastCreatedURL != nil {
+        var canSelectImportedNote = lastCreatedURL != nil && selectionGeneration == selection
+        if canSelectImportedNote {
             do {
-                try await saveCurrentNoteIfNeeded(generation: generation)
+                canSelectImportedNote = try await flushCurrentNoteIfNeeded(generation: generation, selection: selection)
             } catch {
                 guard isCurrentImportBatch(generation) else {
                     return nil
@@ -534,7 +597,7 @@ extension NotesStore {
         }
 
         var selectedURL: URL?
-        if canSelectImportedNote, let lastCreatedURL {
+        if canSelectImportedNote, selectionGeneration == selection, let lastCreatedURL {
             do {
                 let note = try repository.loadNote(at: lastCreatedURL)
                 try select(note)
@@ -569,20 +632,11 @@ extension NotesStore {
         }
         let sourceURL = summary.url
         let generation = repositoryGeneration
+        let selection = selectionGeneration
         do {
-            repeat {
-                try await saveCurrentNoteIfNeeded(generation: generation)
-                guard !Task.isCancelled, isCurrentRepository(generation), !isChangingStorage else {
-                    return nil
-                }
-                await autosaveWorker.finishPendingWrites()
-                guard !Task.isCancelled, isCurrentRepository(generation), !isChangingStorage else {
-                    return nil
-                }
-                // Typing can advance while either the save or its index update suspends.
-            } while selectedNote.map {
-                $0.markdown != editorText
-            } ?? false
+            guard try await flushCurrentNoteIfNeeded(generation: generation, selection: selection) else {
+                return nil
+            }
 
             // No suspension between the clean-editor check and replacing its selection.
             let preservingPin = notes.lazy.filter(\.isPinned).count < NotePinning.maximumPinnedNotes
@@ -867,10 +921,10 @@ extension NotesStore {
 
     /// Removes an asset and, when linked, removes its Markdown references first.
     func deleteAttachment(_ attachment: TextBundleAsset) async {
-        guard canMutateNotes else {
+        guard canMutateNotes, !Task.isCancelled else {
             return
         }
-        guard let selectedNote else {
+        guard let selectedNote, selectedNoteID == selectedNote.id else {
             AppLog.debug("Ignoring attachment delete because no note is selected")
             return
         }
@@ -882,46 +936,46 @@ extension NotesStore {
 
         AppLog.info("Deleting attachment; name=\(attachment.filename); linked=\(attachment.isLinked)")
         let generation = repositoryGeneration
+        let selection = selectionGeneration
+        let assetBaseURL = selectedNote.url.appendingPathComponent(
+            TextBundleNoteRepository.assetsFolder,
+            isDirectory: true
+        )
         cancelDeferredWork()
 
         do {
-            await autosaveWorker.finishPendingWrites()
-            var updatedNote = selectedNote
-            if attachment.isLinked {
-                let assetBaseURL = selectedNote.url.appendingPathComponent(
-                    TextBundleNoteRepository.assetsFolder,
-                    isDirectory: true
-                )
+            await finishPendingEditorWrites()
+            guard isCurrentEditorSelection(generation: generation, selection: selection, noteID: selectedNote.id) else {
+                return
+            }
+
+            while true {
                 let updatedMarkdown = MarkdownAttachmentReferences.removingReferences(
                     to: attachment.url,
                     from: editorText,
                     assetBaseURL: assetBaseURL
                 )
-                updatedNote.markdown = updatedMarkdown
-                editorRevision &+= 1
-                let revision = editorRevision
-                try await autosaveWorker.save(markdown: updatedNote.markdown, at: updatedNote.url)
-                recordPersistedMarkdown(updatedMarkdown, for: updatedNote.id, generation: generation, revision: revision)
-                guard isCurrentRepository(generation), self.selectedNote?.id == updatedNote.id else {
+                if updatedMarkdown != editorText {
+                    // Publish the edit before saving so typing during suspension builds on it.
+                    updateEditorText(updatedMarkdown)
+                }
+                guard try await flushCurrentNoteIfNeeded(generation: generation, selection: selection) else {
                     return
                 }
-                if editorRevision == revision {
-                    editorText = updatedMarkdown
+                if MarkdownAttachmentReferences.removingReferences(
+                    to: attachment.url,
+                    from: editorText,
+                    assetBaseURL: assetBaseURL
+                ) == editorText {
+                    break
                 }
-                guard await indexNote(updatedNote, generation: generation), isCurrentRepository(generation) else {
-                    return
-                }
-            }
-
-            guard isCurrentRepository(generation) else {
-                return
             }
             try repository.deleteAttachment(attachment.url, from: selectedNote.url)
             try refreshNotes()
             try refreshAttachments()
             AppLog.info("Attachment deletion completed; name=\(attachment.filename)")
         } catch {
-            guard isCurrentRepository(generation) else {
+            guard isCurrentEditorSelection(generation: generation, selection: selection, noteID: selectedNote.id) else {
                 return
             }
             do {
@@ -1454,6 +1508,35 @@ private extension NotesStore {
         persistedEditorRevision = revision
     }
 
+    private func isCurrentEditorSelection(generation: UInt64, selection: UInt64, noteID: URL?) -> Bool {
+        !Task.isCancelled && isCurrentRepository(generation) && !isChangingStorage
+            && selectionGeneration == selection && selectedNote?.id == noteID
+    }
+
+    private func finishPendingEditorWrites() async {
+        await autosaveWorker.finishPendingWrites()
+        await editorTransitionPause()
+    }
+
+    /// Drains writes and repeats if typing advanced while a save or index update suspended.
+    private func flushCurrentNoteIfNeeded(generation: UInt64, selection: UInt64) async throws -> Bool {
+        let noteID = selectedNote?.id
+        repeat {
+            guard isCurrentEditorSelection(generation: generation, selection: selection, noteID: noteID) else {
+                return false
+            }
+            try await saveCurrentNoteIfNeeded(generation: generation)
+            guard isCurrentEditorSelection(generation: generation, selection: selection, noteID: noteID) else {
+                return false
+            }
+            await finishPendingEditorWrites()
+            guard isCurrentEditorSelection(generation: generation, selection: selection, noteID: noteID) else {
+                return false
+            }
+        } while selectedNote != nil && selectedNote?.markdown != editorText
+        return true
+    }
+
     private func saveCurrentNoteIfNeeded(generation: UInt64) async throws {
         saveTask?.cancel()
         saveTask = nil
@@ -1476,7 +1559,9 @@ private extension NotesStore {
             return
         }
         try applySavedSummary(repository.summary(for: selectedNote.url))
-        selectedNoteBundleSize = repository.totalBundleSize(at: selectedNote.url)
+        if self.selectedNote?.id == selectedNote.id {
+            selectedNoteBundleSize = repository.totalBundleSize(at: selectedNote.url)
+        }
         AppLog.info("Saved current note before state transition: \(logName(for: selectedNote.url))")
     }
 
