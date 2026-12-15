@@ -1533,7 +1533,7 @@ private extension NotesStore {
             guard isCurrentEditorSelection(generation: generation, selection: selection, noteID: noteID) else {
                 return false
             }
-        } while selectedNote.map { $0.markdown != editorText } ?? false
+        } while selectedNote != nil && selectedNote?.markdown != editorText
         return true
     }
 
